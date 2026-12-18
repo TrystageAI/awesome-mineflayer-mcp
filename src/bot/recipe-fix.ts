@@ -59,6 +59,24 @@ export function refreshRecipeData(bot: Bot): void {
   doPatch();
 }
 
+/**
+ * Normalize one ingredient/shape cell from minecraft-data recipe JSON.
+ *
+ * minecraft-data (>= 1.21.x, e.g. the pc/1.21.11 dataset) stores `ingredients`
+ * entries and `inShape`/`outShape` cells as RAW item-id numbers (with `null`
+ * marking an empty shaped cell), NOT as `{id, count, metadata}` objects.
+ * Reading `.id` off a raw number yields undefined -> the old code fell back to
+ * -1, poisoning every delta entry (id: -1) so `recipesFor` always failed the
+ * inventory check and `craft_item` reported MISSING_MATERIALS for every recipe,
+ * while `null` cells threw "Cannot read properties of null (reading 'id')".
+ * Handle all three shapes defensively: null, raw number, and object.
+ */
+function normCell(cell: any): { id: number; count: number; metadata: number | null } {
+  if (cell == null) return { id: -1, count: 1, metadata: null }; // empty shaped cell
+  if (typeof cell === "number") return { id: cell, count: 1, metadata: null }; // raw item id (actual dataset format)
+  return { id: cell.id ?? -1, count: cell.count ?? 1, metadata: cell.metadata ?? null }; // {id,count,metadata} object (defensive)
+}
+
 /** Build a recipe object with inShape/outShape/delta/ingredients from raw data. */
 function makeRecipe(raw: any): any {
   const result = {
@@ -68,27 +86,15 @@ function makeRecipe(raw: any): any {
   };
 
   const inShape = raw.inShape
-    ? raw.inShape.map((row: any[]) => row.map((cell: any) => ({
-        id: cell.id ?? -1,
-        count: cell.count ?? 1,
-        metadata: cell.metadata ?? null,
-      })))
+    ? raw.inShape.map((row: any[]) => row.map((cell: any) => normCell(cell)))
     : null;
 
   const outShape = raw.outShape
-    ? raw.outShape.map((row: any[]) => row.map((cell: any) => ({
-        id: cell.id ?? -1,
-        count: cell.count ?? 1,
-        metadata: cell.metadata ?? null,
-      })))
+    ? raw.outShape.map((row: any[]) => row.map((cell: any) => normCell(cell)))
     : null;
 
   const ingredients = raw.ingredients
-    ? raw.ingredients.map((ing: any) => ({
-        id: ing.id ?? -1,
-        count: ing.count ?? 1,
-        metadata: ing.metadata ?? null,
-      }))
+    ? raw.ingredients.map((ing: any) => normCell(ing))
     : null;
 
   // Compute delta (net change in inventory)

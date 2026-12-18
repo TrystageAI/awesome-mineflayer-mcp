@@ -14,7 +14,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { isGroupEnabled, READ_ONLY } from "../config.js";
 import { dataResult, errorResult, RawToolResult } from "../util/result.js";
 import { withTimeout } from "../util/async.js";
+import { pulseText } from "../util/pulse.js";
 import type { ToolContext } from "../context.js";
+
+/** Groups whose own output already carries vitals; no pulse appended. */
+const PULSE_EXEMPT_GROUPS = new Set(["state"]);
 
 /** Groups exempt from MCP_READ_ONLY filtering (connection management is not world-mutating). */
 const READ_ONLY_EXEMPT_GROUPS = new Set(["lifecycle"]);
@@ -61,15 +65,24 @@ export function makeRegistrar(ctx: ToolContext): Registrar {
     if (def.annotations) config.annotations = def.annotations;
 
     const callback = async (args: unknown): Promise<CallToolResult> => {
+      let result: CallToolResult;
       try {
         const run = def.handler((args ?? {}) as z.infer<z.ZodObject<S>>, ctx);
         const data =
           def.timeoutMs !== undefined ? await withTimeout(run, def.timeoutMs, `Tool '${def.name}'`) : await run;
         // A handler may return an already-built result (e.g. an image).
-        return data instanceof RawToolResult ? data.result : dataResult(data);
+        result = data instanceof RawToolResult ? data.result : dataResult(data);
       } catch (e) {
-        return errorResult(e);
+        result = errorResult(e);
       }
+      // Vitals pulse: every non-state tool result also carries hp/food/position/
+      // clock plus chat/death events seen since the previous tool call, so the
+      // agent never flies blind between observation calls.
+      if (!PULSE_EXEMPT_GROUPS.has(def.group)) {
+        const pulse = pulseText(ctx);
+        if (pulse) result.content = [...result.content, { type: "text", text: pulse }];
+      }
+      return result;
     };
 
     // SDK 1.29's overloaded signature is hard to satisfy generically; the casts

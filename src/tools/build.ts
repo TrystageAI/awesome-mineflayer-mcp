@@ -42,6 +42,49 @@ function isSolid(block: { name: string; boundingBox?: string } | null): boolean 
   return !!block && block.name !== "air" && block.boundingBox === "block";
 }
 
+/** Auto-pick heuristic for pillar_up: block-ish names, excluding tools/weapons/gear. */
+const PLACEABLE_NAME =
+  /^(cobblestone|cobbled_deepslate|stone|dirt|grass_block|sand|gravel|netherrack|end_stone|blackstone|basalt|tuff|deepslate|andesite|diorite|granite|bricks|nether_bricks|mud|packed_mud)/;
+const NOT_PLACEABLE_NAME = /(pickaxe|sword|axe|shovel|hoe|helmet|chestplate|leggings|boots|bucket|shield|bow|arrow|trapdoor)/;
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Tool family + tier scan. We do NOT use mineflayer-tool /
+ * pathfinder.bestHarvestTool here: on this server (1.21.11) their dig-time
+ * lookup mis-ranks garbage (returns rotten_flesh/string for stone), so the
+ * bot mined stone holding seeds/string. Tier scan is registry-independent.
+ */
+const TOOL_TIERS = ["netherite", "diamond", "iron", "stone", "golden", "wooden"];
+function toolFamilyFor(blockName: string): "pickaxe" | "axe" | "shovel" | "none" {
+  if (/(stone|deepslate|_ore|granite|diorite|andesite|tuff|basalt|blackstone|obsidian|netherrack|end_stone|quartz|calcite|amethyst|coal|redstone|lapis|copper|iron|gold|emerald|diamond|ice)/.test(blockName))
+    return "pickaxe";
+  if (/(log|planks|wood|table|fence|sign|boat|chest|barrel|bookshelf|ladder|stick|sapling|leaves|wool|carpet|note_block|jukebox|door|trapdoor|scaffold|bamboo|pumpkin|melon)/.test(blockName))
+    return "axe";
+  if (/(dirt|grass|sand|gravel|clay|snow|soul_sand|farmland|dirt_path|mud)/.test(blockName)) return "shovel";
+  return "none";
+}
+function bestToolFor(bot: Bot, blockName: string) {
+  const fam = toolFamilyFor(blockName);
+  if (fam === "none") return null;
+  const items = bot.inventory.items().filter((i) => i.name.endsWith(`_${fam}`));
+  for (const t of TOOL_TIERS) {
+    const it = items.find((i) => i.name === `${t}_${fam}`);
+    if (it) return it;
+  }
+  return null;
+}
+async function equipBestToolFor(bot: Bot, block: { name: string }): Promise<boolean> {
+  const t = bestToolFor(bot, block.name);
+  if (!t) return false;
+  try {
+    await bot.equip(t, "hand");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Dig every solid block in `coords` (closest first), repositioning + tooling as needed. */
 async function clearBlocks(
   ctx: ToolContext,
@@ -89,13 +132,7 @@ async function clearBlocks(
           failed++;
           continue;
         }
-        if (bb.tool?.equipForBlock) {
-          try {
-            await bb.tool.equipForBlock(block, {});
-          } catch {
-            /* dig anyway with whatever is held */
-          }
-        }
+        await equipBestToolFor(bot, block!);
         await withTimeout(bot.dig(block!), DEFAULT_ACTION_TIMEOUT_MS, "dig");
         dug++;
       } catch {
@@ -299,6 +336,130 @@ export function registerBuild(reg: Registrar): void {
         }
         return { ok: true, placed, skipped, failed, targeted: coords.length, block: resolved.name };
       } finally {
+        h.release();
+      }
+    },
+  });
+
+  reg({
+    name: "pillar_up",
+    group: "build",
+    description:
+      "Pillar up (jump-place): for each step, digs away solid blocks directly above the bot's head, then jumps and places a block against the top face of the block it stands on at the jump apex, repeating `length` times. `block` is an item NAME (e.g. \"cobblestone\"); omitted = auto-pick the first block-ish stack in the inventory. Consumes one block per step and stops early if the stack runs out. Cancellable; reports placed/failed/ceilingDug.",
+    inputSchema: {
+      length: z.number().int().min(1).max(128).describe("How many blocks up to pillar"),
+      block: z
+        .string()
+        .optional()
+        .describe('Block/item name to pillar with, e.g. "cobblestone" (default: auto-pick from inventory)'),
+    },
+    annotations: { title: "Pillar up", destructiveHint: true },
+    handler: async (args, ctx) => {
+      const bot = ctx.manager.requireBot();
+      const p0 = bot.entity!.position;
+      const sy0 = Math.floor(p0.y);
+
+      // Resolve the pillar block: explicit name, else auto-pick a placeable stack.
+      let resolved: { id: number; name: string };
+      if (args.block) {
+        resolved = resolveItem(bot.registry as never, args.block);
+      } else {
+        const pick = bot.inventory
+          .items()
+          .find((i) => PLACEABLE_NAME.test(i.name) && !NOT_PLACEABLE_NAME.test(i.name));
+        if (!pick) {
+          throw new ToolError(
+            "MISSING_ITEM",
+            "No placeable block in inventory (cobblestone/dirt/stone/…); pass `block` explicitly.",
+          );
+        }
+        resolved = resolveItem(bot.registry as never, pick.name);
+      }
+      const have0 = bot.inventory.items().find((i) => i.name === resolved.name);
+      if (!have0) throw new ToolError("MISSING_ITEM", `Out of ${resolved.name}.`);
+
+      const h = ctx.locks.begin("build", () => {
+        try {
+          bot.pathfinder.stop();
+          bot.stopDigging();
+        } catch {
+          /* ignore */
+        }
+      });
+      let placed = 0;
+      let failed = 0;
+      let ceilingDug = 0;
+      let outOfBlocks = false;
+      try {
+        await bot.equip(resolved.id, "hand");
+        for (let i = 1; i <= args.length; i++) {
+          if (h.signal.aborted) throw new ToolError("CANCELLED", "pillar_up was cancelled");
+          const have = bot.inventory.items().find((it) => it.name === resolved.name);
+          if (!have) {
+            outOfBlocks = true;
+            break;
+          }
+          const p = bot.entity!.position;
+          const fx = Math.floor(p.x);
+          const fz = Math.floor(p.z);
+          const sy = Math.floor(p.y);
+
+          // 1) clear headroom: the two blocks above the standing block must be air to jump.
+          for (const dy of [1, 2]) {
+            const b = bot.blockAt(new Vec3(fx, sy + dy, fz));
+            if (!isSolid(b)) continue;
+            try {
+              await equipBestToolFor(bot, b!);
+              await withTimeout(bot.dig(b!), 10_000, "dig ceiling");
+              ceilingDug++;
+            } catch {
+              failed++;
+            }
+          }
+          // tool plugin may have swapped the hand; put the pillar block back.
+          try {
+            await bot.equip(resolved.id, "hand");
+          } catch {
+            /* keep going */
+          }
+
+          // 2) look down, jump, place against the top face of the standing block at apex.
+          const ref = bot.blockAt(new Vec3(fx, sy, fz));
+          await bot.look(bot.entity!.yaw, 1.45, true);
+          bot.setControlState("jump", true);
+          await sleep(260);
+          let okPlace = false;
+          for (let attempt = 0; attempt < 3 && !okPlace; attempt++) {
+            try {
+              if (ref) await withTimeout(bot.placeBlock(ref, new Vec3(0, 1, 0)), 3000, "place_block");
+              okPlace = true;
+            } catch {
+              await sleep(110);
+            }
+          }
+          await sleep(430);
+          bot.setControlState("jump", false);
+          await sleep(60);
+          if (okPlace) placed++;
+          else failed++;
+        }
+        return {
+          ok: true,
+          placed,
+          failed,
+          ceilingDug,
+          requested: args.length,
+          block: resolved.name,
+          startedY: sy0,
+          endedY: Math.floor(bot.entity!.position.y),
+          outOfBlocks,
+        };
+      } finally {
+        try {
+          bot.setControlState("jump", false);
+        } catch {
+          /* ignore */
+        }
         h.release();
       }
     },
