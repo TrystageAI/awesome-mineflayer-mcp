@@ -42,6 +42,20 @@ function isSolid(block: { name: string; boundingBox?: string } | null): boolean 
   return !!block && block.name !== "air" && block.boundingBox === "block";
 }
 
+/**
+ * Clockwise perimeter cells of a Chebyshev ring of the given radius, starting at
+ * (-r, -r) so consecutive cells (and the lap seam back to (-r,-r)) are adjacent —
+ * the walkable spiral path drill_down uses. 8r cells, e.g. 16 for r=2.
+ */
+function ringCells(r: number): { dx: number; dz: number }[] {
+  const out: { dx: number; dz: number }[] = [];
+  for (let i = -r; i <= r; i++) out.push({ dx: i, dz: -r });
+  for (let i = -r + 1; i <= r; i++) out.push({ dx: r, dz: i });
+  for (let i = r - 1; i >= -r + 1; i--) out.push({ dx: i, dz: r });
+  for (let i = r - 1; i >= -r + 1; i--) out.push({ dx: -r, dz: i });
+  return out;
+}
+
 /** Auto-pick heuristic for pillar_up: block-ish names, excluding tools/weapons/gear. */
 const PLACEABLE_NAME =
   /^(cobblestone|cobbled_deepslate|stone|dirt|grass_block|sand|gravel|netherrack|end_stone|blackstone|basalt|tuff|deepslate|andesite|diorite|granite|bricks|nether_bricks|mud|packed_mud)/;
@@ -423,25 +437,30 @@ export function registerBuild(reg: Registrar): void {
             /* keep going */
           }
 
-          // 2) look down, jump, place against the top face of the standing block at apex.
+          // 2) look down, jump, spam-place once per ~tick (~20-25 CPS) at apex, then verify.
           const ref = bot.blockAt(new Vec3(fx, sy, fz));
           await bot.look(bot.entity!.yaw, 1.45, true);
           bot.setControlState("jump", true);
-          await sleep(260);
+          await sleep(170);
           let okPlace = false;
-          for (let attempt = 0; attempt < 3 && !okPlace; attempt++) {
+          const deadline = Date.now() + 700;
+          while (!okPlace && Date.now() < deadline) {
             try {
-              if (ref) await withTimeout(bot.placeBlock(ref, new Vec3(0, 1, 0)), 3000, "place_block");
+              if (ref) await withTimeout(bot.placeBlock(ref, new Vec3(0, 1, 0)), 120, "place_block");
               okPlace = true;
             } catch {
-              await sleep(110);
+              /* out of reach / cooldown: retry next tick */
             }
+            await sleep(15);
           }
-          await sleep(430);
+          // confirm the pillar block actually landed AND the bot gained height before the next cycle
+          await sleep(150);
+          const landed = bot.blockAt(new Vec3(fx, sy + 1, fz));
+          const gainedY = bot.entity!.position.y >= sy + 0.6;
           bot.setControlState("jump", false);
-          await sleep(60);
-          if (okPlace) placed++;
+          if (okPlace && isSolid(landed) && gainedY) placed++;
           else failed++;
+          await sleep(45);
         }
         return {
           ok: true,
@@ -460,6 +479,141 @@ export function registerBuild(reg: Registrar): void {
         } catch {
           /* ignore */
         }
+        h.release();
+      }
+    },
+  });
+
+  reg({
+    name: "drill_down",
+    group: "build",
+    description:
+      "Drill a spiral staircase straight down, like a drill bit: one lap of a 3-block-high ring around (x,z) drops one block per step, producing a walkable zigzag (spiral) stair from topY down to bottomY. The bot repositions onto the previous step, auto-equips tools, and lays a floor block where the step floor is missing. Cancellable; reports dug/placed/skipped/failed.",
+    inputSchema: {
+      x: z.number().int().describe("Center X of the spiral"),
+      z: z.number().int().describe("Center Z of the spiral"),
+      topY: z.number().int().describe("Feet Y of the first step (the bot's current feet level)"),
+      bottomY: z.number().int().describe("Feet Y of the last step (inclusive)"),
+      radius: z.number().int().min(1).max(4).optional().describe("Ring radius (Chebyshev); default 2 => 16 cells per lap"),
+      height: z.number().int().min(2).max(4).optional().describe("Headroom cells dug above each step floor (default 3)"),
+    },
+    annotations: { title: "Drill spiral staircase", destructiveHint: true },
+    handler: async (args, ctx) => {
+      const bot = ctx.manager.requireBot();
+      const ring = ringCells(args.radius ?? 2);
+      const head = args.height ?? 3;
+      const steps = args.topY - args.bottomY + 1;
+      if (steps <= 0) throw new ToolError("INVALID_ARGS", "topY must be >= bottomY");
+      const bb = bot as unknown as {
+        canDigBlock?: (b: unknown) => boolean;
+      };
+      const h = ctx.locks.begin("build", () => {
+        try {
+          bot.pathfinder.stop();
+          bot.stopDigging();
+        } catch {
+          /* ignore */
+        }
+      });
+      let dug = 0;
+      let placed = 0;
+      let skipped = 0;
+      let failed = 0;
+      try {
+        for (let s = 0; s < steps; s++) {
+          if (h.signal.aborted) throw new ToolError("CANCELLED", "build action was cancelled");
+          const cell = ring[s % ring.length]!;
+          const cx = args.x + cell.dx;
+          const cz = args.z + cell.dz;
+          const feetY = args.topY - s;
+          // stand on the previous step (or near the entry rim for s=0)
+          const prev = ring[(s - 1 + ring.length) % ring.length]!;
+          const sx = s === 0 ? Math.floor(bot.entity.position.x) : args.x + prev.dx;
+          const sz = s === 0 ? Math.floor(bot.entity.position.z) : args.z + prev.dz;
+          const sy = s === 0 ? Math.floor(bot.entity.position.y) : feetY + 1;
+          try {
+            await withTimeout(
+              bot.pathfinder.goto(new goals.GoalNear(sx, sy, sz, s === 0 ? 2.5 : 1.2)),
+              12000,
+              "goto",
+            );
+          } catch {
+            /* no path or timeout: dig from current stand if in reach */
+          }
+          for (let dy = 0; dy < head; dy++) {
+            const pos = new Vec3(cx, feetY + dy, cz);
+            let block = bot.blockAt(pos);
+            if (!isSolid(block)) {
+              skipped++;
+              continue;
+            }
+            try {
+              if (bb.canDigBlock && !bb.canDigBlock(block)) {
+                await withTimeout(
+                  bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
+                  DEFAULT_ACTION_TIMEOUT_MS,
+                  "goto",
+                );
+                block = bot.blockAt(pos);
+                if (!isSolid(block)) {
+                  skipped++;
+                  continue;
+                }
+              }
+              await equipBestToolFor(bot, block!);
+              await withTimeout(bot.dig(block!), DEFAULT_ACTION_TIMEOUT_MS, "dig");
+              dug++;
+            } catch {
+              if (h.signal.aborted) throw new ToolError("CANCELLED", "build action was cancelled");
+              failed++;
+            }
+          }
+          // lay a floor block if the step floor is missing (cave / opened column below)
+          const floor = bot.blockAt(new Vec3(cx, feetY - 1, cz));
+          if (!isSolid(floor)) {
+            try {
+              const mat = bot.inventory
+                .items()
+                .find((i) => PLACEABLE_NAME.test(i.name) && !NOT_PLACEABLE_NAME.test(i.name));
+              if (!mat) throw new ToolError("MISSING_ITEM", "no placeable block for step floor");
+              const refs: { ref: Vec3; face: Vec3 }[] = [
+                { ref: new Vec3(cx, feetY - 2, cz), face: new Vec3(0, 1, 0) },
+                { ref: new Vec3(cx - 1, feetY - 1, cz), face: new Vec3(1, 0, 0) },
+                { ref: new Vec3(cx + 1, feetY - 1, cz), face: new Vec3(-1, 0, 0) },
+                { ref: new Vec3(cx, feetY - 1, cz - 1), face: new Vec3(0, 0, 1) },
+                { ref: new Vec3(cx, feetY - 1, cz + 1), face: new Vec3(0, 0, -1) },
+              ];
+              await bot.equip(mat, "hand");
+              let ok = false;
+              for (const { ref, face } of refs) {
+                const refBlock = bot.blockAt(ref);
+                if (!isSolid(refBlock)) continue;
+                try {
+                  await withTimeout(bot.placeBlock(refBlock!, face), 2000, "place_block");
+                  ok = true;
+                  break;
+                } catch {
+                  /* try next face */
+                }
+              }
+              if (ok) placed++;
+              else failed++;
+            } catch {
+              failed++;
+            }
+          }
+        }
+        return {
+          ok: true,
+          steps,
+          dug,
+          placed,
+          skipped,
+          failed,
+          startedY: args.topY,
+          endedY: args.topY - steps + 1,
+        };
+      } finally {
         h.release();
       }
     },

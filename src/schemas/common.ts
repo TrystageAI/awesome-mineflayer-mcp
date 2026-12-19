@@ -22,10 +22,10 @@ export const Vec3Schema = z
   .object({ x: z.number(), y: z.number(), z: z.number() })
   .describe("A world coordinate {x,y,z}");
 
-/** An item identified by human name or numeric id. */
+/** An item identified by its human-readable registry name (string only; numeric ids are rejected). */
 export const itemRef = z
-  .union([z.string(), z.number().int()])
-  .describe('Item name (e.g. "diamond_pickaxe") or numeric item id');
+  .string()
+  .describe('Item name (e.g. "diamond_pickaxe"); numeric item ids are NOT accepted — use the registry name');
 
 /** A block identified by human name or numeric id. */
 export const blockRef = z

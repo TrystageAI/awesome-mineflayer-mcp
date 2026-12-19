@@ -17,6 +17,7 @@ import type { ActionLocks } from "./action-locks.js";
 import { loadPlugins } from "./plugins.js";
 import { wireBotEvents } from "./wire-events.js";
 import { refreshRecipeData } from "./recipe-fix.js";
+import { startBehaviors } from "./behaviors.js";
 
 export type ConnectionStatus =
   | "disconnected"
@@ -61,6 +62,7 @@ export class BotManager {
   private lastOptions: ConnectOptions | null = null;
   private lastEndReason: string | null = null;
   private detachEvents: (() => void) | null = null;
+  private detachBehaviors: (() => void) | null = null;
   private intentionalQuit = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -258,6 +260,7 @@ export class BotManager {
     // while an auto-reconnect spawn is in flight would be silently undone.
 
     loadPlugins(bot);
+    this.detachBehaviors = startBehaviors(bot);
     this.windows.attach(bot);
     this.detachEvents = wireBotEvents(bot, this.events);
     this.attachLifecycle(bot);
@@ -400,6 +403,8 @@ export class BotManager {
   private detachAndClearBot(): void {
     this.detachEvents?.();
     this.detachEvents = null;
+    this.detachBehaviors?.();
+    this.detachBehaviors = null;
     this.windows.detachFromBot();
     this._bot = null;
   }
